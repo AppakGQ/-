@@ -57,3 +57,12 @@ func queryInt(w http.ResponseWriter, r *http.Request, name string) (int, bool) {
 	}
 	return v, true
 }
+
+// reply — либо успешный ответ, либо централизованная обработка ошибки.
+func reply(w http.ResponseWriter, status int, result any, err error) {
+	if err != nil {
+		response.FromError(w, err)
+		return
+	}
+	response.OK(w, status, result)
+}

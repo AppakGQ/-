@@ -1,181 +1,141 @@
 package services
 
 import (
-	"sort"
+	"context"
+	"database/sql"
 	"time"
 
 	"github.com/AppakGQ/library-management-api/internal/models"
-	"github.com/AppakGQ/library-management-api/internal/storage"
+	"github.com/AppakGQ/library-management-api/internal/repository"
 )
 
 // monthNames — массив названий месяцев.
 var monthNames = [12]string{"Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
 	"Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"}
 
-// LoanService — выдача/возврат книг и статистика.
+// LoanService — выдача/возврат книг (транзакции) и статистика.
 type LoanService struct {
-	store *storage.MemoryStorage
-	now   func() time.Time // подменяется в тестах
+	books   *repository.BookRepository
+	readers *repository.ReaderRepository
+	loans   *repository.LoanRepository
+	tx      *repository.TxManager
+	now     func() time.Time // подменяется в тестах
 }
 
 // NewLoanService создаёт сервис выдач.
-func NewLoanService(store *storage.MemoryStorage) *LoanService {
-	return &LoanService{store: store, now: time.Now}
+func NewLoanService(books *repository.BookRepository, readers *repository.ReaderRepository,
+	loans *repository.LoanRepository, tx *repository.TxManager) *LoanService {
+	return &LoanService{books: books, readers: readers, loans: loans, tx: tx, now: time.Now}
 }
 
-// SetClock подменяет источник времени (для тестов и демонстрации просрочки).
+// SetClock подменяет источник времени (для тестов).
 func (s *LoanService) SetClock(now func() time.Time) { s.now = now }
 
 // GetAll возвращает все выдачи.
-func (s *LoanService) GetAll() []models.Loan {
-	return s.collect(func(models.Loan) bool { return true })
-}
+func (s *LoanService) GetAll(ctx context.Context) ([]models.Loan, error) { return s.loans.List(ctx) }
 
 // GetActive возвращает невозвращённые выдачи.
-func (s *LoanService) GetActive() []models.Loan {
-	return s.collect(func(l models.Loan) bool { return !l.IsReturned })
+func (s *LoanService) GetActive(ctx context.Context) ([]models.Loan, error) {
+	return s.loans.ListActive(ctx)
 }
 
 // GetByID возвращает выдачу по ID.
-func (s *LoanService) GetByID(id int) (*models.Loan, error) {
-	var loan models.Loan
-	err := s.store.View(func(d *storage.Data) error {
-		l, ok := d.Loans[id]
-		if !ok {
-			return ErrLoanNotFound
-		}
-		loan = l
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &loan, nil
+func (s *LoanService) GetByID(ctx context.Context, id int) (*models.Loan, error) {
+	l, err := s.loans.GetByID(ctx, id)
+	return l, orNotFound(err, ErrLoanNotFound)
 }
 
-// Create выдаёт книгу читателю. Все проверки и изменения выполняются
-// под одной эксклюзивной блокировкой — атомарно.
-func (s *LoanService) Create(in models.LoanInput) (*models.Loan, error) {
+// Create выдаёт книгу в ОДНОЙ транзакции:
+//  1. SELECT … FOR UPDATE книги — параллельные выдачи этой книги ждут;
+//  2. SELECT … FOR UPDATE читателя — сериализует проверку лимита выдач;
+//  3. проверки: активность читателя, лимит 5 выдач, AvailableCopies > 0;
+//  4. UPDATE books (available_copies - 1) и INSERT INTO loans.
+//
+// Любая ошибка → ROLLBACK (TxManager.WithTx), данные не меняются.
+func (s *LoanService) Create(ctx context.Context, in models.LoanInput) (*models.Loan, error) {
 	if err := ValidateLoanInput(&in); err != nil {
 		return nil, err
 	}
-	var loan models.Loan
-	err := s.store.Update(func(d *storage.Data) error {
-		book, ok := d.Books[in.BookID]
-		if !ok {
-			return ErrBookNotFound
+	var loan *models.Loan
+	err := s.tx.WithTx(ctx, func(tx *sql.Tx) error {
+		books, readers, loans := s.books.WithTx(tx), s.readers.WithTx(tx), s.loans.WithTx(tx)
+
+		book, err := books.GetForUpdate(ctx, in.BookID)
+		if err != nil {
+			return orNotFound(err, ErrBookNotFound)
 		}
-		reader, ok := d.Readers[in.ReaderID]
-		if !ok {
-			return ErrReaderNotFound
+		reader, err := readers.GetForUpdate(ctx, in.ReaderID)
+		if err != nil {
+			return orNotFound(err, ErrReaderNotFound)
 		}
 		if !reader.IsActive {
 			return ErrReaderInactive
 		}
-		if countActiveLoans(d, reader.ID) >= MaxActiveLoans {
-			return ErrLoanLimitExceeded
-		}
-		if err := borrowCopy(&book); err != nil {
+		active, err := loans.CountActiveByReader(ctx, reader.ID)
+		if err != nil {
 			return err
 		}
-		now := s.now()
-		loan = models.Loan{
-			ID:         d.NextLoanID(),
-			BookID:     book.ID,
-			ReaderID:   reader.ID,
-			BorrowedAt: now,
-			DueDate:    now.AddDate(0, 0, in.Days),
+		if active >= MaxActiveLoans {
+			return ErrLoanLimitExceeded
 		}
-		d.Books[book.ID] = book
-		d.Loans[loan.ID] = loan
-		d.LoansByMonth[now.Month()-1]++
-		return nil
+		if err := borrowCopy(book); err != nil {
+			return err
+		}
+		if err := books.SetAvailable(ctx, book.ID, book.AvailableCopies); err != nil {
+			return err
+		}
+		now := s.now().UTC().Truncate(time.Microsecond)
+		loan = &models.Loan{BookID: book.ID, ReaderID: reader.ID, BorrowedAt: now, DueDate: now.AddDate(0, 0, in.Days)}
+		return loans.Create(ctx, loan)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &loan, nil
+	return loan, nil
 }
 
-// Return оформляет возврат книги.
-func (s *LoanService) Return(id int) (*models.Loan, error) {
-	var loan models.Loan
-	err := s.store.Update(func(d *storage.Data) error {
-		l, ok := d.Loans[id]
-		if !ok {
-			return ErrLoanNotFound
+// Return оформляет возврат книги в транзакции.
+func (s *LoanService) Return(ctx context.Context, id int) (*models.Loan, error) {
+	var loan *models.Loan
+	err := s.tx.WithTx(ctx, func(tx *sql.Tx) error {
+		books, loans := s.books.WithTx(tx), s.loans.WithTx(tx)
+		l, err := loans.GetForUpdate(ctx, id)
+		if err != nil {
+			return orNotFound(err, ErrLoanNotFound)
 		}
 		if l.IsReturned {
 			return ErrAlreadyReturned
 		}
-		markReturned(&l, s.now())
-		if book, ok := d.Books[l.BookID]; ok {
-			returnCopy(&book)
-			d.Books[book.ID] = book
+		markReturned(l, s.now().UTC().Truncate(time.Microsecond))
+		if err := loans.MarkReturned(ctx, l.ID, *l.ReturnedAt); err != nil {
+			return err
 		}
-		d.Loans[id] = l
+		book, err := books.GetForUpdate(ctx, l.BookID)
+		if err != nil {
+			return orNotFound(err, ErrBookNotFound)
+		}
+		returnCopy(book)
 		loan = l
-		return nil
+		return books.SetAvailable(ctx, book.ID, book.AvailableCopies)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &loan, nil
+	return loan, nil
 }
 
-// Statistics вычисляет статистику по текущим данным.
-func (s *LoanService) Statistics() models.Statistics {
-	var st models.Statistics
-	now := s.now()
-	_ = s.store.View(func(d *storage.Data) error {
-		st.TotalBooks = len(d.Books)
-		for _, b := range d.Books {
-			st.TotalCopies += b.TotalCopies
-			st.AvailableCopies += b.AvailableCopies
-		}
-		st.AvailabilityPercent = AvailabilityPercent(st.AvailableCopies, st.TotalCopies)
-		st.TotalReaders = len(d.Readers)
-		for _, l := range d.Loans {
-			if !l.IsReturned {
-				st.ActiveLoans++
-			}
-			if IsOverdue(l, now) {
-				st.OverdueLoans++
-			}
-		}
-		st.TopBooks = topBooks(d, 3)
-		st.LoansByMonth = monthStats(d.LoansByMonth)
-		return nil
-	})
-	return st
+// Statistics — статистика по данным PostgreSQL.
+func (s *LoanService) Statistics(ctx context.Context) (*models.Statistics, error) {
+	st, byMonth, err := s.loans.Stats(ctx, s.now())
+	if err != nil {
+		return nil, err
+	}
+	st.AvailabilityPercent = AvailabilityPercent(st.AvailableCopies, st.TotalCopies)
+	st.LoansByMonth = monthStats(byMonth)
+	return st, nil
 }
 
 // ---------- вспомогательные функции ----------
-
-func (s *LoanService) collect(keep func(models.Loan) bool) []models.Loan {
-	result := make([]models.Loan, 0)
-	_ = s.store.View(func(d *storage.Data) error {
-		for _, l := range d.Loans {
-			if keep(l) {
-				result = append(result, l)
-			}
-		}
-		return nil
-	})
-	sortLoans(result)
-	return result
-}
-
-// countActiveLoans — количество активных выдач читателя.
-func countActiveLoans(d *storage.Data, readerID int) int {
-	count := 0
-	for _, l := range d.Loans {
-		if l.ReaderID == readerID && !l.IsReturned {
-			count++
-		}
-	}
-	return count
-}
 
 // borrowCopy уменьшает количество доступных экземпляров через указатель.
 func borrowCopy(b *models.Book) error {
@@ -213,32 +173,6 @@ func AvailabilityPercent(available, total int) float64 {
 	return float64(int(p*100+0.5)) / 100
 }
 
-// topBooks — n самых часто выдаваемых книг.
-func topBooks(d *storage.Data, n int) []models.TopBook {
-	counts := make(map[int]int)
-	for _, l := range d.Loans {
-		counts[l.BookID]++
-	}
-	top := make([]models.TopBook, 0, len(counts))
-	for bookID, c := range counts {
-		t := models.TopBook{BookID: bookID, LoanCount: c}
-		if b, ok := d.Books[bookID]; ok {
-			t.Title, t.Author = b.Title, b.Author
-		}
-		top = append(top, t)
-	}
-	sort.Slice(top, func(i, j int) bool {
-		if top[i].LoanCount != top[j].LoanCount {
-			return top[i].LoanCount > top[j].LoanCount
-		}
-		return top[i].BookID < top[j].BookID
-	})
-	if len(top) > n {
-		top = top[:n]
-	}
-	return top
-}
-
 // monthStats превращает массив [12]int в срез с названиями месяцев.
 func monthStats(byMonth [12]int) []models.MonthCount {
 	result := make([]models.MonthCount, 0, 12)
@@ -246,9 +180,4 @@ func monthStats(byMonth [12]int) []models.MonthCount {
 		result = append(result, models.MonthCount{Month: i + 1, Name: monthNames[i], Count: byMonth[i]})
 	}
 	return result
-}
-
-// sortLoans сортирует выдачи по ID.
-func sortLoans(loans []models.Loan) {
-	sort.Slice(loans, func(i, j int) bool { return loans[i].ID < loans[j].ID })
 }

@@ -1,6 +1,11 @@
 package services
 
-import "net/http"
+import (
+	"errors"
+	"net/http"
+
+	"github.com/AppakGQ/library-management-api/internal/repository"
+)
 
 // AppError — ошибка бизнес-логики с HTTP-статусом и кодом ошибки.
 type AppError struct {
@@ -31,4 +36,18 @@ var (
 	ErrBookHasActiveLoans = newError(http.StatusConflict, "BOOK_HAS_ACTIVE_LOANS", "Нельзя удалить книгу с активными выдачами")
 	ErrReaderHasLoans     = newError(http.StatusConflict, "READER_HAS_ACTIVE_LOANS", "Нельзя удалить читателя с активными выдачами")
 	ErrCopiesBelowIssued  = newError(http.StatusConflict, "COPIES_BELOW_ISSUED", "Общее количество экземпляров меньше числа выданных")
+
+	// Аутентификация и авторизация (Задание 4).
+	ErrUserEmailExists    = newError(http.StatusConflict, "EMAIL_ALREADY_EXISTS", "Пользователь с таким Email уже зарегистрирован")
+	ErrUsernameExists     = newError(http.StatusConflict, "USERNAME_ALREADY_EXISTS", "Имя пользователя уже занято")
+	ErrInvalidCredentials = newError(http.StatusUnauthorized, "INVALID_CREDENTIALS", "Неверный Email или пароль")
+	ErrUserNotFound       = newError(http.StatusNotFound, "USER_NOT_FOUND", "Пользователь не найден")
 )
+
+// orNotFound заменяет repository.ErrNotFound на доменную ошибку 404.
+func orNotFound(err error, notFound *AppError) error {
+	if errors.Is(err, repository.ErrNotFound) {
+		return notFound
+	}
+	return err
+}

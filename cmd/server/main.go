@@ -1,73 +1,81 @@
 // Library Management API — точка входа.
-// Запуск: go run ./cmd/server
+// Запуск: go run ./cmd/server  (настройки — в .env или переменных окружения)
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
+	"github.com/AppakGQ/library-management-api/internal/config"
+	"github.com/AppakGQ/library-management-api/internal/database"
 	"github.com/AppakGQ/library-management-api/internal/handlers"
-	"github.com/AppakGQ/library-management-api/internal/models"
+	"github.com/AppakGQ/library-management-api/internal/repository"
 	"github.com/AppakGQ/library-management-api/internal/router"
 	"github.com/AppakGQ/library-management-api/internal/services"
-	"github.com/AppakGQ/library-management-api/internal/storage"
 )
 
 func main() {
-	store := storage.NewMemoryStorage()
-	bookSvc := services.NewBookService(store)
-	readerSvc := services.NewReaderService(store)
-	loanSvc := services.NewLoanService(store)
-
-	if os.Getenv("SEED") != "false" {
-		seed(bookSvc, readerSvc)
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("конфигурация: %v", err)
 	}
 
-	handler := router.New(
-		handlers.NewBookHandler(bookSvc),
-		handlers.NewReaderHandler(readerSvc),
-		handlers.NewLoanHandler(loanSvc),
-	)
-
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DatabaseURL)
+	if db == nil {
+		log.Fatalf("PostgreSQL: %v", err)
 	}
+	defer db.Close()
+	if err != nil {
+		// Сервер всё равно стартует: /api/health/db и запросы к данным вернут 503,
+		// пул переподключится, когда PostgreSQL станет доступен.
+		log.Printf("ВНИМАНИЕ: PostgreSQL недоступен при старте: %v", err)
+	} else {
+		log.Println("PostgreSQL: подключение установлено")
+	}
+
+	// repository → services → handlers
+	txm := repository.NewTxManager(db)
+	bookRepo := repository.NewBookRepository(db)
+	readerRepo := repository.NewReaderRepository(db)
+	loanRepo := repository.NewLoanRepository(db)
+	userRepo := repository.NewUserRepository(db)
+
+	tokens := services.NewTokenManager(cfg.JWTSecret, cfg.JWTTTL)
+
+	handler := router.New(router.Handlers{
+		Health:  handlers.NewHealthHandler(db),
+		Auth:    handlers.NewAuthHandler(services.NewAuthService(userRepo, tokens)),
+		Books:   handlers.NewBookHandler(services.NewBookService(bookRepo, loanRepo, txm)),
+		Readers: handlers.NewReaderHandler(services.NewReaderService(readerRepo, loanRepo, txm)),
+		Loans:   handlers.NewLoanHandler(services.NewLoanService(bookRepo, readerRepo, loanRepo, txm)),
+	}, router.Config{Tokens: tokens, RequestTimeout: cfg.QueryTimeout})
+
 	srv := &http.Server{
-		Addr:              ":" + port,
+		Addr:              ":" + cfg.Port,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Printf("Library Management API запущен на http://localhost:%s", port)
-	if err := srv.ListenAndServe(); err != nil {
-		log.Fatal(err)
-	}
-}
 
-// seed добавляет демонстрационные данные (отключается SEED=false).
-func seed(books *services.BookService, readers *services.ReaderService) {
-	demoBooks := []models.BookInput{
-		{Title: "Чистый код", Author: "Robert Martin", Year: 2008, Genre: "IT", TotalCopies: 3},
-		{Title: "Чистая архитектура", Author: "Robert Martin", Year: 2017, Genre: "IT", TotalCopies: 2},
-		{Title: "Абай жолы", Author: "Мухтар Ауэзов", Year: 1942, Genre: "Роман", TotalCopies: 4},
-		{Title: "The Go Programming Language", Author: "Alan Donovan", Year: 2015, Genre: "IT", TotalCopies: 1},
-	}
-	for _, b := range demoBooks {
-		if _, err := books.Create(b); err != nil {
-			log.Printf("seed book: %v", err)
+	go func() {
+		log.Printf("Library Management API запущен на http://localhost:%s", cfg.Port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
 		}
-	}
-	inactive := false
-	demoReaders := []models.ReaderInput{
-		{FirstName: "Аппак", LastName: "Абдали", Email: "appak@example.com", Age: 20},
-		{FirstName: "Айгерим", LastName: "Сапарова", Email: "aigerim@example.com", Age: 22},
-		{FirstName: "Ерлан", LastName: "Касымов", Email: "erlan@example.com", Age: 35, IsActive: &inactive},
-	}
-	for _, r := range demoReaders {
-		if _, err := readers.Create(r); err != nil {
-			log.Printf("seed reader: %v", err)
-		}
-	}
+	}()
+
+	// Корректное завершение по Ctrl+C / SIGTERM.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	<-stop
+	log.Println("остановка сервера…")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
 }

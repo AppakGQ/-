@@ -1,145 +1,105 @@
 package services
 
 import (
-	"sort"
+	"context"
+	"database/sql"
+	"errors"
 
 	"github.com/AppakGQ/library-management-api/internal/models"
-	"github.com/AppakGQ/library-management-api/internal/storage"
+	"github.com/AppakGQ/library-management-api/internal/repository"
 )
 
 // ReaderService — бизнес-логика работы с читателями.
 type ReaderService struct {
-	store *storage.MemoryStorage
+	readers *repository.ReaderRepository
+	loans   *repository.LoanRepository
+	tx      *repository.TxManager
 }
 
 // NewReaderService создаёт сервис читателей.
-func NewReaderService(store *storage.MemoryStorage) *ReaderService {
-	return &ReaderService{store: store}
+func NewReaderService(readers *repository.ReaderRepository, loans *repository.LoanRepository, tx *repository.TxManager) *ReaderService {
+	return &ReaderService{readers: readers, loans: loans, tx: tx}
 }
 
 // GetAll возвращает читателей; если name не пустое — ищет по имени/фамилии.
-func (s *ReaderService) GetAll(name string) []models.Reader {
-	result := make([]models.Reader, 0)
-	_ = s.store.View(func(d *storage.Data) error {
-		for _, r := range d.Readers {
-			if name == "" || containsFold(r.FirstName+" "+r.LastName, name) {
-				result = append(result, r)
-			}
-		}
-		return nil
-	})
-	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
-	return result
+func (s *ReaderService) GetAll(ctx context.Context, name string) ([]models.Reader, error) {
+	return s.readers.List(ctx, name)
 }
 
 // GetByID возвращает читателя по ID.
-func (s *ReaderService) GetByID(id int) (*models.Reader, error) {
-	var reader models.Reader
-	err := s.store.View(func(d *storage.Data) error {
-		r, ok := d.Readers[id]
-		if !ok {
-			return ErrReaderNotFound
-		}
-		reader = r
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &reader, nil
+func (s *ReaderService) GetByID(ctx context.Context, id int) (*models.Reader, error) {
+	r, err := s.readers.GetByID(ctx, id)
+	return r, orNotFound(err, ErrReaderNotFound)
 }
 
-// Create регистрирует читателя с проверкой уникальности Email.
-func (s *ReaderService) Create(in models.ReaderInput) (*models.Reader, error) {
+// Create регистрирует читателя с проверкой уникальности Email
+// (проверка в сервисе + ограничение UNIQUE в БД на случай гонки).
+func (s *ReaderService) Create(ctx context.Context, in models.ReaderInput) (*models.Reader, error) {
 	if err := ValidateReaderInput(&in); err != nil {
 		return nil, err
 	}
-	var reader models.Reader
-	err := s.store.Update(func(d *storage.Data) error {
-		if emailTaken(d, in.Email, 0) {
-			return ErrEmailExists
-		}
-		reader = models.Reader{ID: d.NextReaderID(), IsActive: true} // по умолчанию активен
-		applyReaderInput(&reader, in)
-		d.Readers[reader.ID] = reader
-		return nil
-	})
+	taken, err := s.readers.EmailTaken(ctx, in.Email, 0)
 	if err != nil {
 		return nil, err
 	}
-	return &reader, nil
+	if taken {
+		return nil, ErrEmailExists
+	}
+	r := &models.Reader{IsActive: true} // по умолчанию активен
+	applyReaderInput(r, in)
+	if err := s.readers.Create(ctx, r); err != nil {
+		return nil, mapReaderDuplicate(err)
+	}
+	return r, nil
 }
 
 // Update изменяет данные читателя.
-func (s *ReaderService) Update(id int, in models.ReaderInput) (*models.Reader, error) {
+func (s *ReaderService) Update(ctx context.Context, id int, in models.ReaderInput) (*models.Reader, error) {
 	if err := ValidateReaderInput(&in); err != nil {
 		return nil, err
 	}
-	var reader models.Reader
-	err := s.store.Update(func(d *storage.Data) error {
-		r, ok := d.Readers[id]
-		if !ok {
-			return ErrReaderNotFound
-		}
-		if emailTaken(d, in.Email, id) {
-			return ErrEmailExists
-		}
-		applyReaderInput(&r, in)
-		d.Readers[id] = r
-		reader = r
-		return nil
-	})
+	r, err := s.readers.GetByID(ctx, id)
+	if err != nil {
+		return nil, orNotFound(err, ErrReaderNotFound)
+	}
+	taken, err := s.readers.EmailTaken(ctx, in.Email, id)
 	if err != nil {
 		return nil, err
 	}
-	return &reader, nil
+	if taken {
+		return nil, ErrEmailExists
+	}
+	applyReaderInput(r, in)
+	if err := s.readers.Update(ctx, r); err != nil {
+		return nil, orNotFound(mapReaderDuplicate(err), ErrReaderNotFound)
+	}
+	return r, nil
 }
 
-// Delete удаляет читателя без активных выдач.
-func (s *ReaderService) Delete(id int) error {
-	return s.store.Update(func(d *storage.Data) error {
-		if _, ok := d.Readers[id]; !ok {
-			return ErrReaderNotFound
+// Delete удаляет читателя без активных выдач (в транзакции с блокировкой строки).
+func (s *ReaderService) Delete(ctx context.Context, id int) error {
+	return s.tx.WithTx(ctx, func(tx *sql.Tx) error {
+		readers := s.readers.WithTx(tx)
+		if _, err := readers.GetForUpdate(ctx, id); err != nil {
+			return orNotFound(err, ErrReaderNotFound)
 		}
-		if countActiveLoans(d, id) > 0 {
+		active, err := s.loans.WithTx(tx).CountActiveByReader(ctx, id)
+		if err != nil {
+			return err
+		}
+		if active > 0 {
 			return ErrReaderHasLoans
 		}
-		delete(d.Readers, id)
-		return nil
+		return readers.Delete(ctx, id)
 	})
 }
 
 // Loans возвращает историю выдач читателя.
-func (s *ReaderService) Loans(id int) ([]models.Loan, error) {
-	result := make([]models.Loan, 0)
-	err := s.store.View(func(d *storage.Data) error {
-		if _, ok := d.Readers[id]; !ok {
-			return ErrReaderNotFound
-		}
-		for _, l := range d.Loans {
-			if l.ReaderID == id {
-				result = append(result, l)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+func (s *ReaderService) Loans(ctx context.Context, id int) ([]models.Loan, error) {
+	if _, err := s.readers.GetByID(ctx, id); err != nil {
+		return nil, orNotFound(err, ErrReaderNotFound)
 	}
-	sortLoans(result)
-	return result, nil
-}
-
-// ---------- вспомогательные функции ----------
-
-// emailTaken проверяет уникальность Email (exceptID — ID самого читателя при обновлении).
-func emailTaken(d *storage.Data, email string, exceptID int) bool {
-	for id, r := range d.Readers {
-		if id != exceptID && r.Email == email {
-			return true
-		}
-	}
-	return false
+	return s.loans.ListByReader(ctx, id)
 }
 
 // applyReaderInput копирует данные запроса в читателя через указатель.
@@ -151,4 +111,12 @@ func applyReaderInput(r *models.Reader, in models.ReaderInput) {
 	if in.IsActive != nil { // nil — поле не передано, статус не меняем
 		r.IsActive = *in.IsActive
 	}
+}
+
+// mapReaderDuplicate: нарушение UNIQUE(email) в БД → 409 EMAIL_ALREADY_EXISTS.
+func mapReaderDuplicate(err error) error {
+	if errors.Is(err, repository.ErrDuplicate) {
+		return ErrEmailExists
+	}
+	return err
 }

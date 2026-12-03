@@ -4,11 +4,10 @@ import (
 	"net/http"
 
 	"github.com/AppakGQ/library-management-api/internal/models"
-	"github.com/AppakGQ/library-management-api/internal/response"
 	"github.com/AppakGQ/library-management-api/internal/services"
 )
 
-// BookHandler — обработчики /api/books.
+// BookHandler — обработчики /api/books. SQL здесь не выполняется: только вызовы сервиса.
 type BookHandler struct {
 	svc *services.BookService
 }
@@ -18,7 +17,8 @@ func NewBookHandler(svc *services.BookService) *BookHandler { return &BookHandle
 
 // GetAll — GET /api/books
 func (h *BookHandler) GetAll(w http.ResponseWriter, r *http.Request) {
-	response.OK(w, http.StatusOK, h.svc.GetAll())
+	books, err := h.svc.GetAll(r.Context())
+	reply(w, http.StatusOK, books, err)
 }
 
 // GetByID — GET /api/books/{id}
@@ -27,12 +27,8 @@ func (h *BookHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	book, err := h.svc.GetByID(id)
-	if err != nil {
-		response.FromError(w, err)
-		return
-	}
-	response.OK(w, http.StatusOK, book)
+	book, err := h.svc.GetByID(r.Context(), id)
+	reply(w, http.StatusOK, book, err)
 }
 
 // Create — POST /api/books
@@ -41,12 +37,8 @@ func (h *BookHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	book, err := h.svc.Create(in)
-	if err != nil {
-		response.FromError(w, err)
-		return
-	}
-	response.OK(w, http.StatusCreated, book)
+	book, err := h.svc.Create(r.Context(), in)
+	reply(w, http.StatusCreated, book, err)
 }
 
 // Update — PUT /api/books/{id}
@@ -59,12 +51,8 @@ func (h *BookHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	book, err := h.svc.Update(id, in)
-	if err != nil {
-		response.FromError(w, err)
-		return
-	}
-	response.OK(w, http.StatusOK, book)
+	book, err := h.svc.Update(r.Context(), id, in)
+	reply(w, http.StatusOK, book, err)
 }
 
 // Delete — DELETE /api/books/{id}
@@ -73,11 +61,8 @@ func (h *BookHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.svc.Delete(id); err != nil {
-		response.FromError(w, err)
-		return
-	}
-	response.OK(w, http.StatusOK, map[string]any{"deletedId": id})
+	err := h.svc.Delete(r.Context(), id)
+	reply(w, http.StatusOK, map[string]any{"deletedId": id}, err)
 }
 
 // Search — GET /api/books/search?title=&author=&genre=&year=
@@ -88,5 +73,6 @@ func (h *BookHandler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	f := models.BookFilter{Title: q.Get("title"), Author: q.Get("author"), Genre: q.Get("genre"), Year: year}
-	response.OK(w, http.StatusOK, h.svc.Search(f))
+	books, err := h.svc.Search(r.Context(), f)
+	reply(w, http.StatusOK, books, err)
 }

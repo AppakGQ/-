@@ -1,171 +1,320 @@
-# Library Management API (Задание 3, модули 9–12)
+# Library Management API — Задание 4 (модули 12–15)
 
 **Курс:** CSE5032 Разработка веб-сервисов · **Студент:** Абдали Аппақтілеу
 
-REST API библиотеки на Go: книги, читатели, выдача/возврат книг и статистика.
-Только стандартная библиотека (`net/http`, `encoding/json`, `sync`), без фреймворков и без БД —
-данные хранятся в оперативной памяти в `map` и `slice`.
+Модернизация Library Management API из Задания 3 (ветка и тег `zadanie-3`):
+данные теперь хранятся в **PostgreSQL**, выдача и возврат книг выполняются в **транзакциях**,
+доступ защищён **JWT** с ролями **USER / ADMIN**. Все 19 endpoints и бизнес-правила первой части
+сохранены, добавлено 5 новых — итого **24 endpoints**.
 
-## Запуск
+Стек: Go 1.23 · `net/http` + `http.ServeMux` · `database/sql` + `pgx/v5/stdlib` (без ORM) ·
+`golang-jwt/jwt/v5` · `golang.org/x/crypto/bcrypt`.
 
-Требуется Go **1.22+** (шаблоны маршрутов `GET /api/books/{id}`).
+---
+
+## Быстрый старт
+
+### 1. PostgreSQL
 
 ```bash
-go run ./cmd/server          # сервер на http://localhost:8080
-go build ./...
-go vet ./...
-go test ./...                # 11 автотестов (4 из них — HTTP через httptest)
+# создать пользователя и базы (от имени суперпользователя postgres)
+psql -U postgres -c "CREATE USER library WITH PASSWORD 'library';"
+psql -U postgres -c "CREATE DATABASE library OWNER library;"
+psql -U postgres -c "CREATE DATABASE library_test OWNER library;"   # для интеграционных тестов
 ```
 
-При старте добавляются демо-данные (4 книги, 3 читателя, один из них неактивен).
-Отключить: `SEED=false go run ./cmd/server`. Порт меняется переменной `PORT`.
+Либо через Docker:
+```bash
+docker run -d --name library-pg -e POSTGRES_USER=library -e POSTGRES_PASSWORD=library \
+  -e POSTGRES_DB=library -p 5432:5432 postgres:16
+```
+
+### 2. SQL-скрипты
+
+```bash
+export DATABASE_URL="postgres://library:library@localhost:5432/library?sslmode=disable"
+psql "$DATABASE_URL" -f migrations/001_init.sql          # таблицы, ключи, ограничения
+psql "$DATABASE_URL" -f migrations/002_create_admin.sql  # администратор
+psql "$DATABASE_URL" -f migrations/003_seed_demo.sql     # демо-книги и читатели (необязательно)
+```
+
+### 3. Создание администратора
+
+Публичная регистрация всегда выдаёт роль **USER**. ADMIN назначается только вручную через SQL:
+
+* `002_create_admin.sql` создаёт `admin@library.kz` / пароль **`Admin12345`** (демо — смените!).
+  В БД лежит только bcrypt-хеш.
+* или повысить своего пользователя после регистрации:
+  ```sql
+  UPDATE users SET role = 'ADMIN' WHERE email = 'your@email.com';
+  ```
+
+### 4. Настройки и запуск
+
+```bash
+cp .env.example .env      # указать DB_* (или DATABASE_URL) и JWT_SECRET (≥ 32 символов)
+go run ./cmd/server       # http://localhost:8080
+```
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `PORT` | 8080 | порт HTTP |
+| `DATABASE_URL` | — | строка подключения целиком (приоритетнее DB_*) |
+| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_SSLMODE` | localhost, 5432, postgres, —, library, disable | параметры подключения |
+| `DB_QUERY_TIMEOUT` | 5s | таймаут обработки запроса (context) |
+| `JWT_SECRET` | — (обязателен) | секрет подписи HS256 |
+| `JWT_TTL` | 1h | срок действия токена |
+| `TEST_DATABASE_URL` | — | БД для интеграционных тестов (таблицы пересоздаются!) |
+
+Переменные окружения имеют приоритет над `.env`. Файл `.env` в git не попадает.
+
+### 5. Получить JWT и вызвать защищённый API
+
+```bash
+# вход администратора
+curl -s -X POST localhost:8080/api/auth/login -H "Content-Type: application/json" \
+  -d '{"email":"admin@library.kz","password":"Admin12345"}'
+# → {"statusCode":200,"isSuccess":true,"result":{"accessToken":"eyJ...","tokenType":"Bearer",...}}
+
+TOKEN=eyJ...   # значение accessToken
+
+curl -s localhost:8080/api/statistics -H "Authorization: Bearer $TOKEN"
+curl -s -X POST localhost:8080/api/books -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Алгоритмы","author":"Thomas Cormen","year":2009,"genre":"IT","totalCopies":2}'
+```
+
+### 6. Проверки
+
+```bash
+go build ./...
+go vet ./...
+go test ./...                                   # без БД интеграционные тесты пропускаются (SKIP)
+TEST_DATABASE_URL="postgres://library:library@localhost:5432/library_test?sslmode=disable" \
+  go test -race ./...                           # все 17 тестов, включая PostgreSQL
+```
+
+---
 
 ## Архитектура
 
 ```
 library-management-api/
-├── cmd/server/main.go            # точка входа, сборка зависимостей, демо-данные
+├── cmd/
+│   ├── server/main.go               # конфиг → БД → repository → services → handlers → router
+│   └── jwtgen/main.go               # утилита: выпуск токена с заданным сроком (демо просроченного JWT)
 ├── internal/
-│   ├── models/                   # структуры Book, Reader, Loan, Statistics, DTO запросов
-│   ├── storage/memory.go         # map-хранилище + sync.RWMutex (View/Update)
-│   ├── services/                 # бизнес-логика и правила, валидация, ошибки
-│   ├── handlers/                 # HTTP-обработчики: JSON ⇄ сервисы
-│   ├── router/router.go          # http.ServeMux, 19 маршрутов, 404/405
-│   ├── middleware/logging.go     # логирование запросов, recovery от panic
-│   └── response/response.go      # единый формат ответа
-├── scripts/scenarios.sh          # 15 сценариев защиты (curl)
-└── docs/scenarios-results.md     # результаты сценариев
+│   ├── config/config.go             # переменные окружения + .env
+│   ├── database/postgres.go         # пул pgx, Ping, распознавание «БД недоступна» → 503
+│   ├── models/                      # Book, Reader, Loan, User, DTO, Statistics
+│   ├── repository/                  # ВСЕ SQL-запросы (параметризованные), TxManager
+│   │   ├── repository.go            #   DBTX, WithTx (COMMIT/ROLLBACK), маппинг ошибок
+│   │   ├── book_repository.go
+│   │   ├── reader_repository.go
+│   │   ├── loan_repository.go       #   + агрегаты статистики
+│   │   └── user_repository.go
+│   ├── services/                    # бизнес-правила, валидация, JWT, bcrypt
+│   ├── handlers/                    # HTTP: разбор запроса → сервис → ответ (без SQL)
+│   ├── middleware/
+│   │   ├── logging.go               #   логирование, Recovery (panic → 500), Timeout (context)
+│   │   ├── authentication.go        #   проверка JWT → 401
+│   │   └── authorization.go         #   проверка роли → 403
+│   ├── router/router.go             # публичные / защищённые маршруты, 404 / 405
+│   ├── response/response.go         # единый формат ответа + централизованная обработка ошибок
+│   └── integration/                 # интеграционные тесты с PostgreSQL
+├── migrations/
+│   ├── 001_init.sql                 # структура БД
+│   ├── 002_create_admin.sql         # администратор
+│   └── 003_seed_demo.sql            # демо-данные
+├── scripts/scenarios.sh             # 20 сценариев защиты (curl)
+├── docs/scenarios-results.md        # результаты сценариев
+├── .env.example
+└── go.mod
 ```
 
-Поток запроса: `Recovery → Logging → ServeMux → Handler → Service → MemoryStorage`.
+### Путь запроса
 
-* **Handler** только разбирает запрос (path/query/JSON) и формирует ответ.
-* **Service** проверяет все бизнес-правила и возвращает `*AppError` (HTTP-статус + код ошибки).
-* **Storage** хранит данные; `Update` берёт `Lock`, `View` — `RLock`. Проверка правил и изменение
-  данных при выдаче/возврате выполняются внутри **одной** блокировки, поэтому одновременная выдача
-  последнего экземпляра невозможна (см. тест `TestConcurrentBorrowLastCopy`, запуск с `-race`).
+```
+HTTP → Recovery → Logging → Timeout(ctx) → ServeMux
+     → [Authenticate: JWT → 401] → [RequireRole → 403]
+     → Handler → Service (правила, транзакция) → Repository (SQL) → PostgreSQL
+     ← response.FromError: AppError → 4xx | БД недоступна → 503 | прочее → 500
+```
 
-## Endpoints (19)
+* **Handlers** не выполняют SQL — только вызывают сервисы.
+* **Services** содержат все бизнес-правила первой части (лимит 5 выдач, активность читателя,
+  уникальность Email, запрет удаления с активными выдачами, повторный возврат…).
+* **Repository** — единственное место с SQL. Методы принимают `context.Context`
+  (`QueryContext`, `ExecContext`), поэтому таймаут запроса прерывает и SQL.
 
-| Метод | Endpoint | Описание | Успех |
+---
+
+## Endpoints (24)
+
+| Метод | Endpoint | Доступ | Описание |
 |---|---|---|---|
-| GET | /api/books | Все книги | 200 |
-| GET | /api/books/{id} | Книга по ID | 200 |
-| POST | /api/books | Добавить книгу | 201 |
-| PUT | /api/books/{id} | Обновить книгу | 200 |
-| DELETE | /api/books/{id} | Удалить книгу | 200 |
-| GET | /api/books/search?title=&author=&genre=&year= | Фильтрация книг | 200 |
-| GET | /api/readers | Все читатели (можно `?name=`) | 200 |
-| GET | /api/readers/search?name= | Поиск читателей по имени/фамилии | 200 |
-| GET | /api/readers/{id} | Читатель по ID | 200 |
-| POST | /api/readers | Регистрация читателя | 201 |
-| PUT | /api/readers/{id} | Обновление | 200 |
-| DELETE | /api/readers/{id} | Удаление | 200 |
-| GET | /api/readers/{id}/loans | История выдач читателя | 200 |
-| GET | /api/loans | Все выдачи | 200 |
-| GET | /api/loans/{id} | Выдача по ID | 200 |
-| POST | /api/loans | Выдать книгу | 201 |
-| PUT | /api/loans/{id}/return | Вернуть книгу | 200 |
-| GET | /api/loans/active | Активные выдачи | 200 |
-| GET | /api/statistics | Статистика | 200 |
+| GET | /api/health | публичный | работоспособность приложения |
+| GET | /api/health/db | публичный | соединение с PostgreSQL (без реквизитов) |
+| POST | /api/auth/register | публичный | регистрация (роль USER) |
+| POST | /api/auth/login | публичный | вход, выдача JWT |
+| GET | /api/auth/me | USER, ADMIN | текущий пользователь |
+| GET | /api/books | USER, ADMIN | все книги |
+| GET | /api/books/{id} | USER, ADMIN | книга по ID |
+| GET | /api/books/search?title=&author=&genre=&year= | USER, ADMIN | фильтрация |
+| POST | /api/books | ADMIN | добавить книгу |
+| PUT | /api/books/{id} | ADMIN | обновить книгу |
+| DELETE | /api/books/{id} | ADMIN | удалить книгу |
+| GET | /api/readers | ADMIN | все читатели (`?name=`) |
+| GET | /api/readers/search?name= | ADMIN | поиск по имени/фамилии |
+| GET | /api/readers/{id} | ADMIN | читатель по ID |
+| POST | /api/readers | ADMIN | регистрация читателя |
+| PUT | /api/readers/{id} | ADMIN | обновление |
+| DELETE | /api/readers/{id} | ADMIN | удаление |
+| GET | /api/readers/{id}/loans | ADMIN | история выдач |
+| GET | /api/loans | ADMIN | все выдачи |
+| GET | /api/loans/{id} | ADMIN | выдача по ID |
+| GET | /api/loans/active | ADMIN | активные выдачи |
+| POST | /api/loans | ADMIN | выдать книгу (транзакция) |
+| PUT | /api/loans/{id}/return | ADMIN | вернуть книгу (транзакция) |
+| GET | /api/statistics | ADMIN | статистика |
 
-В таблице задания перечислено 18 маршрутов при заявленных 19 — девятнадцатым добавлен
-`GET /api/readers/search` (требование «поиск по имени» из п. 3.2).
+Неизвестный маршрут → **404 ROUTE_NOT_FOUND**; известный путь с другим методом → **405 METHOD_NOT_ALLOWED**.
 
-Неизвестный маршрут → **404 ROUTE_NOT_FOUND**, известный путь с другим методом → **405 METHOD_NOT_ALLOWED**,
-нечисловой `{id}` → **400 INVALID_ID**, panic → **500 INTERNAL_ERROR**.
-
-## Формат ответа
+## Формат ответов и коды
 
 ```json
-{ "statusCode": 201, "isSuccess": true,
-  "result": { "id": 5, "title": "Алгоритмы", "author": "Thomas Cormen", "year": 2009,
-              "genre": "IT", "totalCopies": 2, "availableCopies": 2 },
-  "errorCode": null, "errorMessage": null }
+{ "statusCode": 200, "isSuccess": true, "result": {}, "errorCode": null, "errorMessage": null }
 ```
 ```json
-{ "statusCode": 409, "isSuccess": false, "result": null,
-  "errorCode": "BOOK_NOT_AVAILABLE", "errorMessage": "Нет доступных экземпляров книги" }
+{ "statusCode": 403, "isSuccess": false, "result": null,
+  "errorCode": "FORBIDDEN", "errorMessage": "Недостаточно прав доступа" }
 ```
 
-### Примеры запросов
+| HTTP | errorCode | Когда |
+|---|---|---|
+| 400 | INVALID_JSON, VALIDATION_ERROR, INVALID_ID, INVALID_QUERY | некорректные данные |
+| 401 | UNAUTHORIZED / INVALID_TOKEN / TOKEN_EXPIRED / INVALID_CREDENTIALS | нет токена, подделка, истёк срок, неверный пароль |
+| 403 | FORBIDDEN | роль не позволяет |
+| 404 | BOOK_NOT_FOUND, READER_NOT_FOUND, LOAN_NOT_FOUND, ROUTE_NOT_FOUND | нет ресурса |
+| 405 | METHOD_NOT_ALLOWED | неподдерживаемый метод |
+| 409 | BOOK_NOT_AVAILABLE, READER_INACTIVE, LOAN_LIMIT_EXCEEDED, LOAN_ALREADY_RETURNED, EMAIL_ALREADY_EXISTS, USERNAME_ALREADY_EXISTS, BOOK_HAS_ACTIVE_LOANS, READER_HAS_ACTIVE_LOANS, COPIES_BELOW_ISSUED | бизнес-правила |
+| 500 | INTERNAL_ERROR | непредвиденная ошибка (детали только в логе) |
+| 503 | DB_UNAVAILABLE | PostgreSQL недоступен / таймаут |
+
+### Примеры запросов и ответов
 
 ```bash
-curl -X POST localhost:8080/api/books -H "Content-Type: application/json" \
-  -d '{"title":"Алгоритмы","author":"Thomas Cormen","year":2009,"genre":"IT","totalCopies":2}'
+# регистрация
+curl -X POST localhost:8080/api/auth/register -H "Content-Type: application/json" \
+  -d '{"username":"student","email":"student@example.com","password":"Student123"}'
+# 201 → {"result":{"id":2,"username":"student","email":"student@example.com","role":"USER",...}}
 
-curl -X POST localhost:8080/api/readers -H "Content-Type: application/json" \
-  -d '{"firstName":"Дана","lastName":"Нурланова","email":"dana@example.com","age":19}'
+# выдача книги (ADMIN)
+curl -X POST localhost:8080/api/loans -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"bookId":4,"readerId":1,"days":14}'
+# 201 → {"result":{"id":1,"bookId":4,"readerId":1,"borrowedAt":"…","dueDate":"…","returnedAt":null,"isReturned":false}}
 
-curl -X POST localhost:8080/api/loans -H "Content-Type: application/json" \
-  -d '{"bookId":1,"readerId":1,"days":14}'        # days необязателен, по умолчанию 14
-
-curl -X PUT  localhost:8080/api/loans/1/return
-curl "localhost:8080/api/books/search?author=Martin&genre=IT"
+# повтор, когда экземпляров нет
+# 409 → {"errorCode":"BOOK_NOT_AVAILABLE","errorMessage":"Нет доступных экземпляров книги"}
 ```
 
-## Бизнес-правила и коды ошибок
+Полные ответы всех сценариев — в [docs/scenarios-results.md](docs/scenarios-results.md).
 
-| Правило | HTTP | errorCode |
+---
+
+## PostgreSQL (модуль 14)
+
+**Таблицы** (`migrations/001_init.sql`): `books`, `readers`, `loans`, `users`.
+
+| Ограничение | Где |
+|---|---|
+| PRIMARY KEY | `id SERIAL` во всех таблицах |
+| FOREIGN KEY | `loans.book_id → books.id`, `loans.reader_id → readers.id` |
+| NOT NULL | все обязательные поля |
+| UNIQUE | `readers.email`, `users.email`, `users.username` |
+| CHECK | `available_copies BETWEEN 0 AND total_copies`, `total_copies >= 1`, `age BETWEEN 6 AND 120`, `year BETWEEN 1450 AND 2100`, `due_date > borrowed_at`, `is_returned = (returned_at IS NOT NULL)`, `role IN ('USER','ADMIN')`, непустые строки |
+
+* **Параметризованные запросы** — значения передаются только как `$1, $2…`. Динамический `WHERE`
+  в поиске собирается из фиксированных фрагментов с плейсхолдерами; спецсимволы `LIKE` (`% _ \`)
+  экранируются (`likePattern`). Сценарий 19 и тест `TestSQLInjectionInSearchIsHarmless`.
+* **context.Context** — middleware `Timeout` задаёт срок обработки, он передаётся во все
+  `QueryContext/ExecContext/BeginTx`; `database.Ping` ограничен 2 с.
+* **Ошибки подключения** распознаёт `database.IsUnavailable` → **503**; сервер стартует и при
+  недоступной БД и сам переподключается, когда PostgreSQL поднимется.
+
+### Транзакции
+
+`repository.TxManager.WithTx` — `BEGIN` → функция → `COMMIT`; при любой ошибке или panic — `ROLLBACK`.
+
+**Выдача** (`LoanService.Create`) — всё в одной транзакции:
+1. `SELECT … FROM books WHERE id=$1 FOR UPDATE` — строка книги блокируется: параллельные
+   выдачи этой книги ждут завершения транзакции;
+2. `SELECT … FROM readers WHERE id=$1 FOR UPDATE` — сериализует проверку лимита для читателя;
+3. проверки: читатель активен, активных выдач < 5, `available_copies > 0`;
+4. `UPDATE books SET available_copies = …` и `INSERT INTO loans …`;
+5. `COMMIT` (или `ROLLBACK` при любой ошибке).
+
+Порядок блокировок фиксирован (книга → читатель), поэтому взаимоблокировок нет. Дополнительная
+защита — `CHECK (available_copies BETWEEN 0 AND total_copies)` в самой БД.
+
+**Возврат** (`LoanService.Return`): `SELECT loan FOR UPDATE` (двойной возврат невозможен) →
+`UPDATE loans` → `SELECT book FOR UPDATE` → `UPDATE books` → `COMMIT`.
+
+Изменение и удаление книг/читателей тоже выполняются в транзакциях с `FOR UPDATE`, чтобы проверка
+«нет активных выдач» и удаление были атомарными.
+
+## Безопасность (модуль 15)
+
+* **Пароли** — только bcrypt-хеш (`bcrypt.DefaultCost`), длина 8–72 байта. Поле
+  `PasswordHash` помечено `json:"-"` и никогда не попадает в ответы.
+* **Регистрация** — всегда роль `USER`; ADMIN — только через SQL (`002_create_admin.sql`).
+* **Вход** — одинаковый ответ 401 для неверного Email и неверного пароля; для несуществующего
+  Email выполняется сравнение с фиктивным хешем, чтобы время ответа не выдавало наличие аккаунта.
+* **JWT (HS256)** содержит `uid` (ID пользователя), `role`, `sub`, `iss`, `iat`, `exp`. Секрет —
+  в `JWT_SECRET` (≥ 32 символов, иначе сервер не стартует). При проверке разрешён только HS256
+  (`alg=none` и подмена алгоритма отклоняются), обязательны `exp` и правильный `iss`.
+* **Middleware**: `Authenticate` (нет/битый/просроченный токен → 401) → `RequireRole` (→ 403).
+* `/api/health/db` возвращает только `UP` / `DB_UNAVAILABLE`, без хоста, логина и текста ошибки.
+* Тела запросов ограничены 1 МБ, неизвестные JSON-поля отклоняются, panic → 500 без деталей.
+
+---
+
+## Тесты (17)
+
+| Тест | Тип | Что проверяет |
 |---|---|---|
-| Книга не существует | 404 | BOOK_NOT_FOUND |
-| Читатель не существует | 404 | READER_NOT_FOUND |
-| Читатель неактивен | 409 | READER_INACTIVE |
-| `AvailableCopies == 0` | 409 | BOOK_NOT_AVAILABLE |
-| Больше 5 активных выдач (`const MaxActiveLoans = 5`) | 409 | LOAN_LIMIT_EXCEEDED |
-| Повторный возврат | 409 | LOAN_ALREADY_RETURNED |
-| Email уже занят | 409 | EMAIL_ALREADY_EXISTS |
-| Удаление книги/читателя с активными выдачами | 409 | BOOK_HAS_ACTIVE_LOANS / READER_HAS_ACTIVE_LOANS |
-| totalCopies меньше числа выданных экземпляров | 409 | COPIES_BELOW_ISSUED |
-| Битый JSON, лишние поля, пустое тело | 400 | INVALID_JSON |
-| Пустые обязательные поля, неверный Email/возраст/год | 400 | VALIDATION_ERROR |
+| `router.TestHealthIsPublic` | httptest | `/api/health` без токена → 200 |
+| `router.TestHealthDBUnavailableReturns503` | httptest | недоступная БД → 503 без реквизитов |
+| `router.TestProtectedWithoutTokenReturns401` | httptest, auth | защищённые маршруты без токена → 401 |
+| `router.TestInvalidAndExpiredTokenReturn401` | httptest, auth | битый, чужой, просроченный JWT → 401 |
+| `router.TestUserRoleGetsForbidden403` | httptest, authz | USER на ADMIN-маршрутах → 403 |
+| `router.TestUnknownRouteAndMethod` | httptest | 404, 405, 400 на битый JSON |
+| `services.TestJWTContainsUserRoleAndExpiry` | auth | содержимое токена |
+| `services.TestJWTRejectsExpiredForeignAndNoneAlg` | auth | просрочка, чужой секрет, `alg=none` |
+| `services.TestPasswordIsStoredAsBcryptHash` | auth | bcrypt |
+| `services.TestValidation` | unit | валидация, процент доступности |
+| `integration.TestPostgresBookCRUDAndPersistence` | PostgreSQL | CRUD + чтение новым пулом (сохранность) |
+| `integration.TestPostgresLoanBusinessRules` | PostgreSQL | правила части 1 на БД |
+| `integration.TestTransactionRollback` | PostgreSQL, транзакция | ROLLBACK после UPDATE+INSERT, неудачная выдача не меняет данные |
+| `integration.TestConcurrentBorrowOfLastCopy` | PostgreSQL, транзакция | 15 горутин → ровно 1 выдача |
+| `integration.TestSQLInjectionInSearchIsHarmless` | PostgreSQL | SQL-инъекции в поиске |
+| `integration.TestStatisticsFromPostgres` | PostgreSQL | статистика, просрочка, топ-3, месяцы |
+| `integration.TestAuthFlowOverHTTP` | httptest + PostgreSQL | регистрация, 409, вход, 401, роли USER/ADMIN, bcrypt в БД |
 
-При выдаче `AvailableCopies` уменьшается на 1, при возврате — увеличивается на 1.
+## 20 сценариев защиты
 
-## Где используются конструкции Go (модули 1–4)
+```bash
+bash scripts/scenarios.sh      # при запущенном сервере; для №15 попросит перезапустить сервер
+```
 
-| Конструкция | Где |
-|---|---|
-| `int`, `string`, `bool`, `float64` | модели; `AvailabilityPercent()` возвращает `float64` (`services/loan_service.go`) |
-| `if/else`, `switch` | `ValidateBookInput` (switch), правила выдачи в `LoanService.Create` |
-| Циклы `for` | поиск/фильтрация (`Search`, `matchesFilter`), подсчёты (`countActiveLoans`, `Statistics`) |
-| `struct` | `internal/models/*` |
-| `const` | `MaxActiveLoans`, `DefaultLoanDays`, `MaxLoanDays`, … (`services/validation.go`) |
-| `map[int]Book`, `map[int]Reader`, `map[int]Loan` | `storage/memory.go` |
-| `[]Book` | результаты `GetAll`/`Search` (`mapToSortedBooks`) |
-| `[12]int` | `Data.LoansByMonth` — выдачи по месяцам; `[12]string monthNames` |
-| Указатели | `borrowCopy(*Book)`, `returnCopy(*Book)`, `applyTotalCopies(*Book)`, `markReturned(*Loan)`, `applyReaderInput(*Reader)`, `ReturnedAt *time.Time`, `IsActive *bool` в запросе |
-| Несколько возвращаемых значений | `GetByID(id) (*models.Book, error)`, `pathID() (int, bool)` |
-| `error` | `services.AppError` реализует `error`; `errors.As/Is` в `response.FromError` и тестах |
-| Собственные функции (≥10, без обработчиков) | `ValidateBookInput`, `ValidateReaderInput`, `ValidateLoanInput`, `IsValidEmail`, `normalizeBookInput`, `mapToSortedBooks`, `matchesFilter`, `containsFold`, `applyTotalCopies`, `hasActiveLoansForBook`, `emailTaken`, `applyReaderInput`, `countActiveLoans`, `borrowCopy`, `returnCopy`, `markReturned`, `IsOverdue`, `AvailabilityPercent`, `topBooks`, `monthStats`, `sortLoans` |
-| `net/http`, `encoding/json` | `handlers/`, `response/` |
-| `http.ServeMux`, path/query-параметры | `router/router.go`, `r.PathValue("id")`, `r.URL.Query()` |
-| Middleware | `middleware.Logging`, `middleware.Recovery` |
-| `sync.RWMutex` | `storage.MemoryStorage.View/Update` |
+Все 20 сценариев дают ожидаемый результат — таблица и полный вывод в
+[docs/scenarios-results.md](docs/scenarios-results.md). Просроченный токен для сценария 9:
+`go run ./cmd/jwtgen -uid 1 -role ADMIN -ttl -1m`.
 
-## Статистика (`GET /api/statistics`)
+## Что сохранено из Задания 3
 
-Вычисляется из текущих данных: `totalBooks`, `totalCopies`, `availableCopies`, `availabilityPercent`,
-`totalReaders`, `activeLoans`, `overdueLoans` (не возвращена и `dueDate` прошёл), `topBooks` (топ-3 по
-числу выдач), `loansByMonth` (12 месяцев из массива `[12]int`).
-
-## Тесты
-
-| Тест | Что проверяет |
-|---|---|
-| `TestBorrowAndReturnChangesAvailableCopies` | выдача/возврат, 409 при 0 экземпляров, повторный возврат |
-| `TestMaxFiveActiveLoans` | лимит 5 активных выдач |
-| `TestInactiveReaderAndDeleteRules` | неактивный читатель, запрет удаления с активными выдачами |
-| `TestDuplicateEmail` | уникальность Email (без учёта регистра) |
-| `TestConcurrentBorrowLastCopy` | 20 горутин → ровно одна выдача последнего экземпляра |
-| `TestStatistics` | счётчики, просрочка, топ-3, выдачи по месяцам |
-| `TestValidation` | проверка Email и обязательных полей |
-| `TestCreateAndGetBookHTTP` *(httptest)* | POST/GET/search по HTTP |
-| `TestInvalidJSONReturns400` *(httptest)* | 400 на битый JSON и пустые поля |
-| `TestLoanToMissingReaderReturns404` *(httptest)* | 404 при выдаче несуществующему читателю |
-| `TestUnknownRouteAndMethod` *(httptest)* | 404, 405, 400 на некорректный id |
-
-## Результаты 15 сценариев
-
-Скрипт: `bash scripts/scenarios.sh` (при запущенном сервере). Все 15 сценариев дают ожидаемые коды —
-полная таблица и ответы в [docs/scenarios-results.md](docs/scenarios-results.md).
+Все URL, методы и назначение 19 endpoints; единый формат ответа; бизнес-правила (лимит 5 выдач,
+неактивный читатель, `AvailableCopies == 0`, повторный возврат, уникальность Email, запрет удаления
+с активными выдачами); статистика (`[12]int` по месяцам, топ-3, просрочки); middleware логирования;
+обработка 404/405. Хранилище `memory.go` (map + `sync.RWMutex`) заменено слоем `repository`
+поверх PostgreSQL, а защиту от гонок теперь обеспечивают транзакции и `SELECT … FOR UPDATE`.
